@@ -1,0 +1,118 @@
+module Sse.Status exposing
+    ( Status(..)
+    , isOpen
+    , isClosed
+    , isConnecting
+    , toString
+    )
+
+
+{-| Connection lifecycle status for Server-Sent Events connections.
+
+Maps to the EventSource readyState values with an additional Error state
+for reporting connection problems.
+
+
+# Types
+
+@docs Status
+
+
+# Queries
+
+@docs isOpen, isClosed, isConnecting
+
+
+# Display
+
+@docs toString
+
+-}
+
+
+
+-- TYPES
+
+
+{-| Connection lifecycle status.
+
+- `Connecting` - EventSource readyState 0. Initial connection or reconnection in progress.
+- `Open` - EventSource readyState 1. Connection is open and receiving events.
+- `Closed` - EventSource readyState 2. Connection has been closed.
+- `Error` - An error occurred. The String contains a description when available.
+  The EventSource may still attempt to reconnect automatically.
+-}
+type Status
+    = Connecting
+    | Open
+    | Closed
+    | Error String
+
+
+
+-- QUERIES
+
+
+{-| Check if the connection is currently open and receiving events. -}
+isOpen : Status -> Bool
+isOpen status =
+    case status of
+        Open ->
+            True
+
+        _ ->
+            False
+
+
+{-| Check if the connection is in a terminal closed state.
+
+Returns True only for explicit `Closed` status, not for `Error`
+(since errors may trigger automatic reconnection).
+-}
+isClosed : Status -> Bool
+isClosed status =
+    case status of
+        Closed ->
+            True
+
+        _ ->
+            False
+
+
+{-| Check if the connection is attempting to connect.
+
+Returns True for the `Connecting` status.
+-}
+isConnecting : Status -> Bool
+isConnecting status =
+    case status of
+        Connecting ->
+            True
+
+        _ ->
+            False
+
+
+
+-- DISPLAY
+
+
+{-| Human-readable description of the connection status. -}
+toString : Status -> String
+toString status =
+    case status of
+        Connecting ->
+            "Connecting"
+
+        Open ->
+            "Open"
+
+        Closed ->
+            "Closed"
+
+        Error reason ->
+            if String.isEmpty reason then
+                "Error"
+
+            else
+                "Error: " ++ reason

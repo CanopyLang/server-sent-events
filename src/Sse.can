@@ -1,0 +1,747 @@
+effect module Sse where { command = MyCmd, subscription = MySub } exposing
+    ( listen
+    , listenNamed
+    , close
+    , decodeData
+    , on
+    , onJson
+    , Message
+    , Error(..)
+    , Config
+    , NamedConfig
+    , EventListener
+    , MySub(..)
+    , MyCmd(..)
+    , subMap
+    , cmdMap
+    , toStatusMsg
+    , toMessageMsg
+    )
+
+
+{-| Server-Sent Events client with typed messages, named event support,
+and automatic reconnection.
+
+SSE connections are managed as subscriptions. The runtime creates EventSource
+instances when you subscribe and closes them when you unsubscribe. The browser
+handles reconnection and Last-Event-ID resume automatically.
+
+
+# Subscriptions
+
+@docs listen, listenNamed
+
+
+# Commands
+
+@docs close
+
+
+# Types
+
+@docs Message, Config, NamedConfig, EventListener, Error
+
+
+# Helpers
+
+@docs decodeData, on, onJson
+
+-}
+
+
+foreign import javascript "external/sse.js" as SseFFI
+
+import Dict exposing (Dict)
+import Json.Decode
+import Platform
+import Process
+import Sse.Status as Status exposing (Status)
+import Task exposing (Task)
+
+
+
+-- TYPES
+
+
+{-| An incoming SSE message.
+
+Contains the parsed data, the optional event name, and the last event ID
+for resume support.
+-}
+type alias Message =
+    { data : String
+    , eventName : Maybe String
+    , lastEventId : String
+    }
+
+
+{-| Configuration for an SSE connection.
+
+Declare this in your `subscriptions` function to establish and maintain
+an SSE connection. The runtime creates the EventSource when you subscribe
+and closes it when you unsubscribe.
+-}
+type alias Config msg =
+    { url : String
+    , withCredentials : Bool
+    , onMessage : Message -> msg
+    , onStatus : Status -> msg
+    }
+
+
+{-| Extended configuration that supports named event types.
+
+Use this when your SSE endpoint sends events with the `event:` field.
+Each named event gets its own message constructor.
+-}
+type alias NamedConfig msg =
+    { url : String
+    , withCredentials : Bool
+    , events : List (EventListener msg)
+    , onMessage : Message -> msg
+    , onStatus : Status -> msg
+    }
+
+
+{-| A listener for a named SSE event type.
+
+Pairs an event name (matching the `event:` field in the SSE stream) with
+a message constructor.
+-}
+type alias EventListener msg =
+    { name : String
+    , onEvent : Message -> msg
+    }
+
+
+{-| Errors that can occur when processing SSE messages. -}
+type Error
+    = ConnectionError String
+    | DecodeError String
+
+
+
+-- SUBSCRIPTIONS
+
+
+{-| Subscribe to messages from an SSE endpoint.
+
+Creates an EventSource connection to the given URL. The connection is
+managed by the effect manager -- it is created when you first subscribe
+and closed when you unsubscribe (i.e., when `listen` is no longer in
+your `subscriptions` output).
+
+The browser handles reconnection automatically. After a disconnect, the
+EventSource will attempt to reconnect, sending the Last-Event-ID header
+so the server can resume from where it left off.
+
+    subscriptions : Model -> Sub Msg
+    subscriptions _ =
+        Sse.listen
+            { url = "/api/events"
+            , withCredentials = False
+            , onMessage = SseMessage
+            , onStatus = SseStatus
+            }
+-}
+listen : Config msg -> Sub msg
+listen config =
+    subscription (Listen config.url config.withCredentials [] config.onMessage config.onStatus)
+
+
+{-| Subscribe to named events from an SSE endpoint.
+
+Like `listen`, but supports multiple named event types. Each event name
+maps to its own message constructor.
+
+    subscriptions : Model -> Sub Msg
+    subscriptions _ =
+        Sse.listenNamed
+            { url = "/api/events"
+            , withCredentials = False
+            , events =
+                [ Sse.on "notification" NotificationReceived
+                , Sse.on "update" DataUpdated
+                ]
+            , onMessage = GenericMessage
+            , onStatus = SseStatus
+            }
+-}
+listenNamed : NamedConfig msg -> Sub msg
+listenNamed config =
+    subscription (Listen config.url config.withCredentials config.events config.onMessage config.onStatus)
+
+
+
+-- COMMANDS
+
+
+{-| Explicitly close an SSE connection.
+
+Normally connections are closed automatically when you stop subscribing.
+Use this Cmd when you need to close a connection imperatively (e.g., in
+response to a user action) without waiting for the next subscription cycle.
+
+    update msg model =
+        case msg of
+            StopListening ->
+                ( model, Sse.close "/api/events" )
+-}
+close : String -> Cmd msg
+close url =
+    command (Close url)
+
+
+
+-- HELPERS
+
+
+{-| Decode the data field of an SSE message as JSON.
+
+Convenience function for parsing the `data` field of a `Message` using
+a JSON decoder.
+
+    handleMessage : Sse.Message -> Msg
+    handleMessage message =
+        case Sse.decodeData notificationDecoder message of
+            Ok notification ->
+                NotificationParsed notification
+
+            Err reason ->
+                ParseError reason
+-}
+decodeData : Json.Decode.Decoder a -> Message -> Result String a
+decodeData decoder message =
+    case Json.Decode.decodeString decoder message.data of
+        Ok value ->
+            Ok value
+
+        Err err ->
+            Err (Json.Decode.errorToString err)
+
+
+{-| Create an EventListener for a named event.
+
+Convenience for constructing EventListener records.
+
+    Sse.on "notification" NotificationReceived
+-}
+on : String -> (Message -> msg) -> EventListener msg
+on name handler =
+    { name = name
+    , onEvent = handler
+    }
+
+
+{-| Create an EventListener that decodes JSON data.
+
+Combines event name matching with JSON decoding. If decoding fails,
+the error message constructor is called.
+
+    Sse.onJson "notification" notificationDecoder
+        { onOk = NotificationParsed
+        , onErr = ParseError
+        }
+-}
+onJson : String -> Json.Decode.Decoder a -> { onOk : a -> msg, onErr : String -> msg } -> EventListener msg
+onJson name decoder callbacks =
+    { name = name
+    , onEvent = decodeEventData decoder callbacks
+    }
+
+
+decodeEventData : Json.Decode.Decoder a -> { onOk : a -> msg, onErr : String -> msg } -> Message -> msg
+decodeEventData decoder callbacks message =
+    case decodeData decoder message of
+        Ok value ->
+            callbacks.onOk value
+
+        Err reason ->
+            callbacks.onErr reason
+
+
+
+-- EFFECT MANAGER INTERNALS
+
+
+type MySub msg
+    = Listen String Bool (List (EventListener msg)) (Message -> msg) (Status -> msg)
+
+
+type MyCmd msg
+    = Close String
+
+
+subMap : (a -> b) -> MySub a -> MySub b
+subMap func (Listen url creds events onMessage onStatus) =
+    Listen url creds (List.map (mapEventListener func) events) (func << onMessage) (func << onStatus)
+
+
+mapEventListener : (a -> b) -> EventListener a -> EventListener b
+mapEventListener func listener =
+    { name = listener.name
+    , onEvent = func << listener.onEvent
+    }
+
+
+cmdMap : (a -> b) -> MyCmd a -> MyCmd b
+cmdMap func cmd =
+    case cmd of
+        Close url ->
+            Close url
+
+
+
+-- STATE
+
+
+type alias State msg =
+    { connections : Dict String (ConnectionState msg)
+    }
+
+
+type alias ConnectionState msg =
+    { handle : Json.Decode.Value
+    , status : Status
+    , onMessage : Message -> msg
+    , onStatus : Status -> msg
+    , eventListeners : List (EventListener msg)
+    , explicitClose : Bool
+    }
+
+
+type SelfMsg
+    = SseOpen String
+    | SseMessage String String String String
+    | SseNamedMessage String String String String
+    | SseClosed String
+    | SseError String String
+
+
+
+-- INIT
+
+
+init : Task Never (State msg)
+init =
+    Task.succeed { connections = Dict.empty }
+
+
+
+-- ON EFFECTS
+
+
+onEffects : Platform.Router msg SelfMsg -> List (MyCmd msg) -> List (MySub msg) -> State msg -> Task Never (State msg)
+onEffects router cmds subs state =
+    let
+        activeSubs =
+            collectSubs subs
+
+        newState =
+            processSubscriptionChanges router activeSubs state
+    in
+    newState
+        |> Task.andThen (processCommands router cmds)
+
+
+collectSubs : List (MySub msg) -> Dict String (MySub msg)
+collectSubs subs =
+    List.foldl addSub Dict.empty subs
+
+
+addSub : MySub msg -> Dict String (MySub msg) -> Dict String (MySub msg)
+addSub sub dict =
+    case sub of
+        Listen url _ _ _ _ ->
+            Dict.insert url sub dict
+
+
+processSubscriptionChanges : Platform.Router msg SelfMsg -> Dict String (MySub msg) -> State msg -> Task Never (State msg)
+processSubscriptionChanges router activeSubs state =
+    let
+        currentUrls =
+            Dict.keys state.connections
+
+        activeUrls =
+            Dict.keys activeSubs
+
+        toClose =
+            List.filter (\url -> not (Dict.member url activeSubs)) currentUrls
+
+        toOpen =
+            List.filter (\url -> not (Dict.member url state.connections)) activeUrls
+
+        toUpdate =
+            List.filter (\url -> Dict.member url state.connections) activeUrls
+    in
+    closeConnections toClose state
+        |> Task.andThen (openNewConnections router activeSubs toOpen)
+        |> Task.andThen (updateExistingSubs activeSubs toUpdate)
+
+
+closeConnections : List String -> State msg -> Task Never (State msg)
+closeConnections urls state =
+    case urls of
+        [] ->
+            Task.succeed state
+
+        url :: rest ->
+            closeOne url state
+                |> Task.andThen (closeConnections rest)
+
+
+closeOne : String -> State msg -> Task Never (State msg)
+closeOne url state =
+    case Dict.get url state.connections of
+        Nothing ->
+            Task.succeed state
+
+        Just conn ->
+            SseFFI.closeConnection conn.handle
+                |> Task.andThen (\_ -> Task.succeed { state | connections = Dict.remove url state.connections })
+
+
+openNewConnections : Platform.Router msg SelfMsg -> Dict String (MySub msg) -> List String -> State msg -> Task Never (State msg)
+openNewConnections router activeSubs urls state =
+    case urls of
+        [] ->
+            Task.succeed state
+
+        url :: rest ->
+            case Dict.get url activeSubs of
+                Nothing ->
+                    openNewConnections router activeSubs rest state
+
+                Just (Listen _ creds events onMessage onStatus) ->
+                    openConnection router url creds events onMessage onStatus state
+                        |> Task.andThen (openNewConnections router activeSubs rest)
+
+
+openConnection : Platform.Router msg SelfMsg -> String -> Bool -> List (EventListener msg) -> (Message -> msg) -> (Status -> msg) -> State msg -> Task Never (State msg)
+openConnection router url creds events onMessage onStatus state =
+    let
+        sendSelf event =
+            Platform.sendToSelf router (decodeSelfEvent url event)
+    in
+    SseFFI.connect url creds sendSelf
+        |> Task.andThen (finishOpen router url events onMessage onStatus state sendSelf)
+
+
+finishOpen : Platform.Router msg SelfMsg -> String -> List (EventListener msg) -> (Message -> msg) -> (Status -> msg) -> State msg -> (Json.Decode.Value -> Task Never ()) -> Json.Decode.Value -> Task Never (State msg)
+finishOpen router url events onMessage onStatus state sendSelf handle =
+    let
+        conn =
+            { handle = handle
+            , status = Status.Connecting
+            , onMessage = onMessage
+            , onStatus = onStatus
+            , eventListeners = events
+            , explicitClose = False
+            }
+    in
+    registerNamedListeners handle events sendSelf
+        |> Task.andThen (\_ -> Task.succeed { state | connections = Dict.insert url conn state.connections })
+
+
+registerNamedListeners : Json.Decode.Value -> List (EventListener msg) -> (Json.Decode.Value -> Task Never ()) -> Task Never ()
+registerNamedListeners handle events sendSelf =
+    case events of
+        [] ->
+            Task.succeed ()
+
+        event :: rest ->
+            SseFFI.addNamedListener handle event.name sendSelf
+                |> Task.andThen (\_ -> registerNamedListeners handle rest sendSelf)
+
+
+decodeSelfEvent : String -> Json.Decode.Value -> SelfMsg
+decodeSelfEvent url eventValue =
+    case SseFFI.decodeSelfMsg selfMsgDecoder eventValue of
+        Just selfMsg ->
+            tagWithUrl url selfMsg
+
+        Nothing ->
+            SseError url "decode error"
+
+
+tagWithUrl : String -> SelfMsg -> SelfMsg
+tagWithUrl url selfMsg =
+    case selfMsg of
+        SseOpen _ ->
+            SseOpen url
+
+        SseMessage _ d e i ->
+            SseMessage url d e i
+
+        SseNamedMessage _ d e i ->
+            SseNamedMessage url d e i
+
+        SseClosed _ ->
+            SseClosed url
+
+        SseError _ reason ->
+            SseError url reason
+
+
+selfMsgDecoder : Json.Decode.Decoder SelfMsg
+selfMsgDecoder =
+    Json.Decode.field "$" Json.Decode.string
+        |> Json.Decode.andThen decodeSelfMsgByType
+
+
+decodeSelfMsgByType : String -> Json.Decode.Decoder SelfMsg
+decodeSelfMsgByType msgType =
+    case msgType of
+        "Open" ->
+            Json.Decode.succeed (SseOpen "")
+
+        "Message" ->
+            Json.Decode.map3 (SseMessage "")
+                (Json.Decode.field "a" Json.Decode.string)
+                (Json.Decode.field "b" Json.Decode.string)
+                (Json.Decode.field "c" Json.Decode.string)
+
+        "NamedMessage" ->
+            Json.Decode.map3 (SseNamedMessage "")
+                (Json.Decode.field "a" Json.Decode.string)
+                (Json.Decode.field "b" Json.Decode.string)
+                (Json.Decode.field "c" Json.Decode.string)
+
+        "Closed" ->
+            Json.Decode.succeed (SseClosed "")
+
+        "Error" ->
+            Json.Decode.field "a" Json.Decode.string
+                |> Json.Decode.map (SseError "")
+
+        _ ->
+            Json.Decode.fail ("Unknown SSE self message type: " ++ msgType)
+
+
+updateExistingSubs : Dict String (MySub msg) -> List String -> State msg -> Task Never (State msg)
+updateExistingSubs activeSubs urls state =
+    case urls of
+        [] ->
+            Task.succeed state
+
+        url :: rest ->
+            let
+                updatedState =
+                    case ( Dict.get url activeSubs, Dict.get url state.connections ) of
+                        ( Just (Listen _ _ events onMessage onStatus), Just conn ) ->
+                            { state
+                                | connections =
+                                    Dict.insert url
+                                        { conn
+                                            | onMessage = onMessage
+                                            , onStatus = onStatus
+                                            , eventListeners = events
+                                        }
+                                        state.connections
+                            }
+
+                        _ ->
+                            state
+            in
+            updateExistingSubs activeSubs rest updatedState
+
+
+
+-- COMMANDS
+
+
+processCommands : Platform.Router msg SelfMsg -> List (MyCmd msg) -> State msg -> Task Never (State msg)
+processCommands router cmds state =
+    case cmds of
+        [] ->
+            Task.succeed state
+
+        cmd :: rest ->
+            processOneCommand router cmd state
+                |> Task.andThen (processCommands router rest)
+
+
+processOneCommand : Platform.Router msg SelfMsg -> MyCmd msg -> State msg -> Task Never (State msg)
+processOneCommand router cmd state =
+    case cmd of
+        Close url ->
+            case Dict.get url state.connections of
+                Just conn ->
+                    let
+                        updatedConn =
+                            { conn | explicitClose = True }
+
+                        updatedState =
+                            { state | connections = Dict.insert url updatedConn state.connections }
+                    in
+                    SseFFI.closeConnection conn.handle
+                        |> Task.andThen (\_ -> Task.succeed updatedState)
+
+                Nothing ->
+                    Task.succeed state
+
+
+
+-- SELF MSG
+
+
+onSelfMsg : Platform.Router msg SelfMsg -> SelfMsg -> State msg -> Task Never (State msg)
+onSelfMsg router selfMsg state =
+    case selfMsg of
+        SseOpen url ->
+            handleOpen router url state
+
+        SseMessage url msgData eventName lastId ->
+            handleMessage router url msgData eventName lastId state
+
+        SseNamedMessage url msgData eventName lastId ->
+            handleNamedMessage router url msgData eventName lastId state
+
+        SseClosed url ->
+            handleClosed router url state
+
+        SseError url reason ->
+            handleError router url reason state
+
+
+handleOpen : Platform.Router msg SelfMsg -> String -> State msg -> Task Never (State msg)
+handleOpen router url state =
+    case Dict.get url state.connections of
+        Nothing ->
+            Task.succeed state
+
+        Just conn ->
+            let
+                updatedConn =
+                    { conn | status = Status.Open }
+
+                updatedState =
+                    { state | connections = Dict.insert url updatedConn state.connections }
+            in
+            Platform.sendToApp router (conn.onStatus Status.Open)
+                |> Task.andThen (\_ -> Task.succeed updatedState)
+
+
+handleMessage : Platform.Router msg SelfMsg -> String -> String -> String -> String -> State msg -> Task Never (State msg)
+handleMessage router url msgData eventName lastId state =
+    case Dict.get url state.connections of
+        Nothing ->
+            Task.succeed state
+
+        Just conn ->
+            let
+                message =
+                    buildMessage msgData eventName lastId
+            in
+            Platform.sendToApp router (conn.onMessage message)
+                |> Task.andThen (\_ -> Task.succeed state)
+
+
+handleNamedMessage : Platform.Router msg SelfMsg -> String -> String -> String -> String -> State msg -> Task Never (State msg)
+handleNamedMessage router url msgData eventName lastId state =
+    case Dict.get url state.connections of
+        Nothing ->
+            Task.succeed state
+
+        Just conn ->
+            let
+                message =
+                    buildMessage msgData eventName lastId
+
+                handler =
+                    findEventHandler eventName conn.eventListeners
+            in
+            case handler of
+                Just onEvent ->
+                    Platform.sendToApp router (onEvent message)
+                        |> Task.andThen (\_ -> Task.succeed state)
+
+                Nothing ->
+                    Platform.sendToApp router (conn.onMessage message)
+                        |> Task.andThen (\_ -> Task.succeed state)
+
+
+buildMessage : String -> String -> String -> Message
+buildMessage msgData eventName lastId =
+    { data = msgData
+    , eventName =
+        if String.isEmpty eventName then
+            Nothing
+
+        else
+            Just eventName
+    , lastEventId = lastId
+    }
+
+
+findEventHandler : String -> List (EventListener msg) -> Maybe (Message -> msg)
+findEventHandler eventName listeners =
+    case listeners of
+        [] ->
+            Nothing
+
+        listener :: rest ->
+            if listener.name == eventName then
+                Just listener.onEvent
+
+            else
+                findEventHandler eventName rest
+
+
+handleClosed : Platform.Router msg SelfMsg -> String -> State msg -> Task Never (State msg)
+handleClosed router url state =
+    case Dict.get url state.connections of
+        Nothing ->
+            Task.succeed state
+
+        Just conn ->
+            let
+                updatedConn =
+                    { conn | status = Status.Closed }
+
+                updatedState =
+                    { state | connections = Dict.insert url updatedConn state.connections }
+            in
+            Platform.sendToApp router (conn.onStatus Status.Closed)
+                |> Task.andThen (\_ -> Task.succeed updatedState)
+
+
+handleError : Platform.Router msg SelfMsg -> String -> String -> State msg -> Task Never (State msg)
+handleError router url reason state =
+    case Dict.get url state.connections of
+        Nothing ->
+            Task.succeed state
+
+        Just conn ->
+            let
+                errorStatus =
+                    Status.Error reason
+
+                updatedConn =
+                    { conn | status = errorStatus }
+
+                updatedState =
+                    { state | connections = Dict.insert url updatedConn state.connections }
+            in
+            Platform.sendToApp router (conn.onStatus errorStatus)
+                |> Task.andThen (\_ -> Task.succeed updatedState)
+
+
+
+-- PUBLIC HELPERS (exposed for testing)
+
+
+{-| Convert a Status to a message using the onStatus callback.
+Exposed for testing.
+-}
+toStatusMsg : (Status -> msg) -> Status -> msg
+toStatusMsg onStatus status =
+    onStatus status
+
+
+{-| Convert a Message to a message using the onMessage callback.
+Exposed for testing.
+-}
+toMessageMsg : (Message -> msg) -> Message -> msg
+toMessageMsg onMessage message =
+    onMessage message

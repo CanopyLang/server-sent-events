@@ -1,0 +1,500 @@
+module Test.Sse exposing (main, tests)
+
+import Basics exposing (..)
+import Expect
+import Json.Decode
+import Test exposing (..)
+import Sse
+import Sse.Status as Status exposing (Status(..))
+
+
+main : Test
+main =
+    tests
+
+
+tests : Test
+tests =
+    describe "Sse"
+        [ messageTests
+        , decodeDataTests
+        , onTests
+        , onJsonTests
+        , helperTests
+        , cmdMapTests
+        , subMapTests
+        , errorTests
+        ]
+
+
+messageTests : Test
+messageTests =
+    describe "Message"
+        [ test "message with all fields" <|
+            \() ->
+                let
+                    msg =
+                        { data = "hello"
+                        , eventName = Just "update"
+                        , lastEventId = "42"
+                        }
+                in
+                Expect.equal "hello" msg.data
+        , test "message with no event name" <|
+            \() ->
+                let
+                    msg =
+                        { data = "data"
+                        , eventName = Nothing
+                        , lastEventId = ""
+                        }
+                in
+                case msg.eventName of
+                    Nothing ->
+                        Expect.pass
+
+                    Just _ ->
+                        Expect.fail "Expected Nothing"
+        , test "message lastEventId" <|
+            \() ->
+                let
+                    msg =
+                        { data = "test"
+                        , eventName = Nothing
+                        , lastEventId = "evt-123"
+                        }
+                in
+                Expect.equal "evt-123" msg.lastEventId
+        ]
+
+
+decodeDataTests : Test
+decodeDataTests =
+    describe "decodeData"
+        [ test "decodes valid JSON string" <|
+            \() ->
+                let
+                    msg =
+                        { data = "\"hello\""
+                        , eventName = Nothing
+                        , lastEventId = ""
+                        }
+                in
+                case Sse.decodeData Json.Decode.string msg of
+                    Ok val ->
+                        Expect.equal "hello" val
+
+                    Err _ ->
+                        Expect.fail "Expected Ok"
+        , test "decodes valid JSON int" <|
+            \() ->
+                let
+                    msg =
+                        { data = "42"
+                        , eventName = Nothing
+                        , lastEventId = ""
+                        }
+                in
+                case Sse.decodeData Json.Decode.int msg of
+                    Ok val ->
+                        Expect.equal 42 val
+
+                    Err _ ->
+                        Expect.fail "Expected Ok"
+        , test "decodes valid JSON object" <|
+            \() ->
+                let
+                    msg =
+                        { data = "{\"name\":\"test\"}"
+                        , eventName = Nothing
+                        , lastEventId = ""
+                        }
+
+                    decoder =
+                        Json.Decode.field "name" Json.Decode.string
+                in
+                case Sse.decodeData decoder msg of
+                    Ok val ->
+                        Expect.equal "test" val
+
+                    Err _ ->
+                        Expect.fail "Expected Ok"
+        , test "returns Err for invalid JSON" <|
+            \() ->
+                let
+                    msg =
+                        { data = "not json"
+                        , eventName = Nothing
+                        , lastEventId = ""
+                        }
+                in
+                case Sse.decodeData Json.Decode.int msg of
+                    Ok _ ->
+                        Expect.fail "Expected Err"
+
+                    Err _ ->
+                        Expect.pass
+        , test "returns Err for wrong type" <|
+            \() ->
+                let
+                    msg =
+                        { data = "\"hello\""
+                        , eventName = Nothing
+                        , lastEventId = ""
+                        }
+                in
+                case Sse.decodeData Json.Decode.int msg of
+                    Ok _ ->
+                        Expect.fail "Expected Err"
+
+                    Err _ ->
+                        Expect.pass
+        , test "decodes JSON bool" <|
+            \() ->
+                let
+                    msg =
+                        { data = "true"
+                        , eventName = Nothing
+                        , lastEventId = ""
+                        }
+                in
+                case Sse.decodeData Json.Decode.bool msg of
+                    Ok val ->
+                        Expect.equal True val
+
+                    Err _ ->
+                        Expect.fail "Expected Ok"
+        , test "decodes JSON float" <|
+            \() ->
+                let
+                    msg =
+                        { data = "3.14"
+                        , eventName = Nothing
+                        , lastEventId = ""
+                        }
+                in
+                case Sse.decodeData Json.Decode.float msg of
+                    Ok val ->
+                        Expect.within (Expect.Absolute 0.001) 3.14 val
+
+                    Err _ ->
+                        Expect.fail "Expected Ok"
+        , test "decodes JSON list" <|
+            \() ->
+                let
+                    msg =
+                        { data = "[1,2,3]"
+                        , eventName = Nothing
+                        , lastEventId = ""
+                        }
+                in
+                case Sse.decodeData (Json.Decode.list Json.Decode.int) msg of
+                    Ok val ->
+                        Expect.equal [1, 2, 3] val
+
+                    Err _ ->
+                        Expect.fail "Expected Ok"
+        , test "decodes nested JSON" <|
+            \() ->
+                let
+                    msg =
+                        { data = "{\"user\":{\"id\":1}}"
+                        , eventName = Nothing
+                        , lastEventId = ""
+                        }
+
+                    decoder =
+                        Json.Decode.at ["user", "id"] Json.Decode.int
+                in
+                case Sse.decodeData decoder msg of
+                    Ok val ->
+                        Expect.equal 1 val
+
+                    Err _ ->
+                        Expect.fail "Expected Ok"
+        , test "error message contains details" <|
+            \() ->
+                let
+                    msg =
+                        { data = "{}"
+                        , eventName = Nothing
+                        , lastEventId = ""
+                        }
+                in
+                case Sse.decodeData (Json.Decode.field "missing" Json.Decode.string) msg of
+                    Ok _ ->
+                        Expect.fail "Expected Err"
+
+                    Err reason ->
+                        Expect.true "Error should mention field" (String.contains "missing" reason)
+        ]
+
+
+onTests : Test
+onTests =
+    describe "on"
+        [ test "creates EventListener with name" <|
+            \() ->
+                let
+                    listener =
+                        Sse.on "notification" identity
+                in
+                Expect.equal "notification" listener.name
+        , test "creates EventListener with handler" <|
+            \() ->
+                let
+                    listener =
+                        Sse.on "update" .data
+
+                    msg =
+                        { data = "test-data"
+                        , eventName = Just "update"
+                        , lastEventId = ""
+                        }
+                in
+                Expect.equal "test-data" (listener.onEvent msg)
+        , test "handler receives full message" <|
+            \() ->
+                let
+                    listener =
+                        Sse.on "evt" .lastEventId
+
+                    msg =
+                        { data = "d"
+                        , eventName = Just "evt"
+                        , lastEventId = "id-99"
+                        }
+                in
+                Expect.equal "id-99" (listener.onEvent msg)
+        ]
+
+
+onJsonTests : Test
+onJsonTests =
+    describe "onJson"
+        [ test "decodes valid JSON and calls onOk" <|
+            \() ->
+                let
+                    listener =
+                        Sse.onJson "update" Json.Decode.int
+                            { onOk = \n -> "ok:" ++ String.fromInt n
+                            , onErr = \e -> "err:" ++ e
+                            }
+
+                    msg =
+                        { data = "42"
+                        , eventName = Just "update"
+                        , lastEventId = ""
+                        }
+                in
+                Expect.equal "ok:42" (listener.onEvent msg)
+        , test "calls onErr for invalid JSON" <|
+            \() ->
+                let
+                    listener =
+                        Sse.onJson "update" Json.Decode.int
+                            { onOk = \n -> "ok:" ++ String.fromInt n
+                            , onErr = \_ -> "parse-error"
+                            }
+
+                    msg =
+                        { data = "not-a-number"
+                        , eventName = Just "update"
+                        , lastEventId = ""
+                        }
+                in
+                Expect.equal "parse-error" (listener.onEvent msg)
+        , test "has correct event name" <|
+            \() ->
+                let
+                    listener =
+                        Sse.onJson "metric" Json.Decode.string
+                            { onOk = identity
+                            , onErr = identity
+                            }
+                in
+                Expect.equal "metric" listener.name
+        , test "decodes object and calls onOk" <|
+            \() ->
+                let
+                    decoder =
+                        Json.Decode.field "value" Json.Decode.string
+
+                    listener =
+                        Sse.onJson "data" decoder
+                            { onOk = \v -> "got:" ++ v
+                            , onErr = \e -> "err:" ++ e
+                            }
+
+                    msg =
+                        { data = "{\"value\":\"hello\"}"
+                        , eventName = Just "data"
+                        , lastEventId = ""
+                        }
+                in
+                Expect.equal "got:hello" (listener.onEvent msg)
+        ]
+
+
+helperTests : Test
+helperTests =
+    describe "helpers"
+        [ test "toStatusMsg" <|
+            \() ->
+                Sse.toStatusMsg Status.toString Open
+                    |> Expect.equal "Open"
+        , test "toStatusMsg Connecting" <|
+            \() ->
+                Sse.toStatusMsg Status.toString Connecting
+                    |> Expect.equal "Connecting"
+        , test "toStatusMsg Error" <|
+            \() ->
+                Sse.toStatusMsg Status.toString (Error "timeout")
+                    |> Expect.equal "Error: timeout"
+        , test "toMessageMsg extracts data" <|
+            \() ->
+                let
+                    msg =
+                        { data = "payload"
+                        , eventName = Nothing
+                        , lastEventId = ""
+                        }
+                in
+                Sse.toMessageMsg .data msg
+                    |> Expect.equal "payload"
+        , test "toMessageMsg extracts lastEventId" <|
+            \() ->
+                let
+                    msg =
+                        { data = "d"
+                        , eventName = Nothing
+                        , lastEventId = "abc"
+                        }
+                in
+                Sse.toMessageMsg .lastEventId msg
+                    |> Expect.equal "abc"
+        ]
+
+
+cmdMapTests : Test
+cmdMapTests =
+    describe "cmdMap"
+        [ test "preserves Close url" <|
+            \() ->
+                case Sse.cmdMap String.toUpper (Sse.Close "/api/events") of
+                    Sse.Close url ->
+                        Expect.equal "/api/events" url
+        , test "preserves Close different url" <|
+            \() ->
+                case Sse.cmdMap String.toUpper (Sse.Close "/stream") of
+                    Sse.Close url ->
+                        Expect.equal "/stream" url
+        ]
+
+
+subMapTests : Test
+subMapTests =
+    describe "subMap"
+        [ test "maps onMessage function" <|
+            \() ->
+                let
+                    original =
+                        Sse.Listen "/url" False [] .data Status.toString
+
+                    mapped =
+                        Sse.subMap String.toUpper original
+
+                    msg =
+                        { data = "hello"
+                        , eventName = Nothing
+                        , lastEventId = ""
+                        }
+                in
+                case mapped of
+                    Sse.Listen url creds events onMsg onStat ->
+                        Expect.equal "HELLO" (onMsg msg)
+        , test "maps onStatus function" <|
+            \() ->
+                let
+                    original =
+                        Sse.Listen "/url" False [] .data Status.toString
+
+                    mapped =
+                        Sse.subMap String.toUpper original
+                in
+                case mapped of
+                    Sse.Listen url creds events onMsg onStat ->
+                        Expect.equal "OPEN" (onStat Open)
+        , test "preserves url" <|
+            \() ->
+                let
+                    original =
+                        Sse.Listen "/api/stream" True [] .data Status.toString
+
+                    mapped =
+                        Sse.subMap String.toUpper original
+                in
+                case mapped of
+                    Sse.Listen url creds events onMsg onStat ->
+                        Expect.equal "/api/stream" url
+        , test "preserves withCredentials" <|
+            \() ->
+                let
+                    original =
+                        Sse.Listen "/url" True [] .data Status.toString
+
+                    mapped =
+                        Sse.subMap String.toUpper original
+                in
+                case mapped of
+                    Sse.Listen url creds events onMsg onStat ->
+                        Expect.equal True creds
+        , test "maps event listeners" <|
+            \() ->
+                let
+                    listener =
+                        Sse.on "evt" .data
+
+                    original =
+                        Sse.Listen "/url" False [listener] .data Status.toString
+
+                    mapped =
+                        Sse.subMap String.toUpper original
+
+                    msg =
+                        { data = "test"
+                        , eventName = Just "evt"
+                        , lastEventId = ""
+                        }
+                in
+                case mapped of
+                    Sse.Listen url creds events onMsg onStat ->
+                        case events of
+                            [] ->
+                                Expect.fail "Expected one event listener"
+
+                            e :: _ ->
+                                Expect.equal "TEST" (e.onEvent msg)
+        ]
+
+
+errorTests : Test
+errorTests =
+    describe "Error type"
+        [ test "ConnectionError" <|
+            \() ->
+                case Sse.ConnectionError "failed" of
+                    Sse.ConnectionError reason ->
+                        Expect.equal "failed" reason
+
+                    Sse.DecodeError _ ->
+                        Expect.fail "Expected ConnectionError"
+        , test "DecodeError" <|
+            \() ->
+                case Sse.DecodeError "bad json" of
+                    Sse.DecodeError reason ->
+                        Expect.equal "bad json" reason
+
+                    Sse.ConnectionError _ ->
+                        Expect.fail "Expected DecodeError"
+        ]

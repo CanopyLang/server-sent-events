@@ -1,0 +1,67 @@
+module Test.Status exposing (main, tests)
+
+import Basics exposing (..)
+import Expect
+import Test exposing (..)
+import Sse.Status as Status exposing (Status(..))
+
+
+main : Test
+main =
+    tests
+
+
+tests : Test
+tests =
+    describe "Sse.Status"
+        [ toStringTests
+        , queryTests
+        ]
+
+
+toStringTests : Test
+toStringTests =
+    describe "toString"
+        [ test "Connecting" <|
+            \() -> Status.toString Connecting |> Expect.equal "Connecting"
+        , test "Open" <|
+            \() -> Status.toString Open |> Expect.equal "Open"
+        , test "Closed" <|
+            \() -> Status.toString Closed |> Expect.equal "Closed"
+        , test "Error with reason" <|
+            \() -> Status.toString (Error "timeout") |> Expect.equal "Error: timeout"
+        , test "Error empty reason" <|
+            \() -> Status.toString (Error "") |> Expect.equal "Error"
+        , test "Error with detailed reason" <|
+            \() -> Status.toString (Error "connection refused") |> Expect.equal "Error: connection refused"
+        ]
+
+
+queryTests : Test
+queryTests =
+    describe "queries"
+        [ test "isOpen Open" <|
+            \() -> Status.isOpen Open |> Expect.equal True
+        , test "isOpen Connecting" <|
+            \() -> Status.isOpen Connecting |> Expect.equal False
+        , test "isOpen Closed" <|
+            \() -> Status.isOpen Closed |> Expect.equal False
+        , test "isOpen Error" <|
+            \() -> Status.isOpen (Error "err") |> Expect.equal False
+        , test "isClosed Closed" <|
+            \() -> Status.isClosed Closed |> Expect.equal True
+        , test "isClosed Open" <|
+            \() -> Status.isClosed Open |> Expect.equal False
+        , test "isClosed Connecting" <|
+            \() -> Status.isClosed Connecting |> Expect.equal False
+        , test "isClosed Error" <|
+            \() -> Status.isClosed (Error "err") |> Expect.equal False
+        , test "isConnecting Connecting" <|
+            \() -> Status.isConnecting Connecting |> Expect.equal True
+        , test "isConnecting Open" <|
+            \() -> Status.isConnecting Open |> Expect.equal False
+        , test "isConnecting Closed" <|
+            \() -> Status.isConnecting Closed |> Expect.equal False
+        , test "isConnecting Error" <|
+            \() -> Status.isConnecting (Error "err") |> Expect.equal False
+        ]
