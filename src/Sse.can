@@ -10,6 +10,9 @@ effect module Sse where { command = MyCmd, subscription = MySub } exposing
     , Config
     , NamedConfig
     , EventListener
+    , ReconnectConfig
+    , defaultReconnect
+    , noReconnect
     , MySub(..)
     , MyCmd(..)
     , subMap
@@ -20,11 +23,13 @@ effect module Sse where { command = MyCmd, subscription = MySub } exposing
 
 
 {-| Server-Sent Events client with typed messages, named event support,
-and automatic reconnection.
+and automatic reconnection with exponential backoff.
 
 SSE connections are managed as subscriptions. The runtime creates EventSource
-instances when you subscribe and closes them when you unsubscribe. The browser
-handles reconnection and Last-Event-ID resume automatically.
+instances when you subscribe and closes them when you unsubscribe. On transient
+disconnects the effect manager closes the browser's EventSource (preventing its
+fixed-delay built-in reconnect) and schedules a new connection attempt using
+exponential backoff with configurable parameters.
 
 
 # Subscriptions
@@ -39,7 +44,12 @@ handles reconnection and Last-Event-ID resume automatically.
 
 # Types
 
-@docs Message, Config, NamedConfig, EventListener, Error
+@docs Message, Config, NamedConfig, EventListener, ReconnectConfig, Error
+
+
+# Reconnect Defaults
+
+@docs defaultReconnect, noReconnect
 
 
 # Helpers
@@ -75,17 +85,77 @@ type alias Message =
     }
 
 
+{-| Backoff configuration for automatic reconnection.
+
+When an SSE connection drops unexpectedly, the effect manager closes the
+browser's native EventSource (which has a fixed ~3 second reconnect delay)
+and schedules a new connection attempt using this policy.
+
+  - `initialDelay` — delay before the first reconnect attempt, in milliseconds.
+  - `multiplier`   — factor by which the delay grows on each subsequent attempt.
+  - `maxDelay`     — cap on the computed delay, in milliseconds.
+  - `maxAttempts`  — optional hard limit on reconnect attempts. `Nothing` means
+    retry indefinitely.
+-}
+type alias ReconnectConfig =
+    { initialDelay : Float
+    , multiplier : Float
+    , maxDelay : Float
+    , maxAttempts : Maybe Int
+    }
+
+
+{-| Sensible defaults: start at 1 s, double each time, cap at 30 s, no attempt
+limit.
+-}
+defaultReconnect : ReconnectConfig
+defaultReconnect =
+    { initialDelay = 1000
+    , multiplier = 2.0
+    , maxDelay = 30000
+    , maxAttempts = Nothing
+    }
+
+
+{-| Disable automatic reconnection entirely.
+
+Use this when you want full control over reconnect logic in your `update`
+function by watching the `onStatus` callback for `Error` or `Closed`.
+-}
+noReconnect : ReconnectConfig
+noReconnect =
+    { initialDelay = 0
+    , multiplier = 1.0
+    , maxDelay = 0
+    , maxAttempts = Just 0
+    }
+
+
 {-| Configuration for an SSE connection.
 
 Declare this in your `subscriptions` function to establish and maintain
 an SSE connection. The runtime creates the EventSource when you subscribe
 and closes it when you unsubscribe.
+
+Set `reconnect = Sse.defaultReconnect` to enable exponential backoff
+reconnection. Use `Sse.noReconnect` to disable automatic reconnection.
+
+    subscriptions : Model -> Sub Msg
+    subscriptions _ =
+        Sse.listen
+            { url = "/api/events"
+            , withCredentials = False
+            , onMessage = SseMessage
+            , onStatus = SseStatus
+            , reconnect = Sse.defaultReconnect
+            }
 -}
 type alias Config msg =
     { url : String
     , withCredentials : Bool
     , onMessage : Message -> msg
     , onStatus : Status -> msg
+    , reconnect : ReconnectConfig
     }
 
 
@@ -100,6 +170,7 @@ type alias NamedConfig msg =
     , events : List (EventListener msg)
     , onMessage : Message -> msg
     , onStatus : Status -> msg
+    , reconnect : ReconnectConfig
     }
 
 
@@ -127,13 +198,13 @@ type Error
 {-| Subscribe to messages from an SSE endpoint.
 
 Creates an EventSource connection to the given URL. The connection is
-managed by the effect manager -- it is created when you first subscribe
+managed by the effect manager — it is created when you first subscribe
 and closed when you unsubscribe (i.e., when `listen` is no longer in
 your `subscriptions` output).
 
-The browser handles reconnection automatically. After a disconnect, the
-EventSource will attempt to reconnect, sending the Last-Event-ID header
-so the server can resume from where it left off.
+On transient disconnects, the effect manager closes the browser's native
+EventSource and schedules reconnection using exponential backoff per the
+`reconnect` config.
 
     subscriptions : Model -> Sub Msg
     subscriptions _ =
@@ -142,11 +213,20 @@ so the server can resume from where it left off.
             , withCredentials = False
             , onMessage = SseMessage
             , onStatus = SseStatus
+            , reconnect = Sse.defaultReconnect
             }
 -}
 listen : Config msg -> Sub msg
 listen config =
-    subscription (Listen config.url config.withCredentials [] config.onMessage config.onStatus)
+    subscription
+        (Listen
+            config.url
+            config.withCredentials
+            []
+            config.onMessage
+            config.onStatus
+            config.reconnect
+        )
 
 
 {-| Subscribe to named events from an SSE endpoint.
@@ -165,11 +245,20 @@ maps to its own message constructor.
                 ]
             , onMessage = GenericMessage
             , onStatus = SseStatus
+            , reconnect = Sse.defaultReconnect
             }
 -}
 listenNamed : NamedConfig msg -> Sub msg
 listenNamed config =
-    subscription (Listen config.url config.withCredentials config.events config.onMessage config.onStatus)
+    subscription
+        (Listen
+            config.url
+            config.withCredentials
+            config.events
+            config.onMessage
+            config.onStatus
+            config.reconnect
+        )
 
 
 
@@ -181,6 +270,7 @@ listenNamed config =
 Normally connections are closed automatically when you stop subscribing.
 Use this Cmd when you need to close a connection imperatively (e.g., in
 response to a user action) without waiting for the next subscription cycle.
+This also disables automatic reconnection for that connection.
 
     update msg model =
         case msg of
@@ -265,7 +355,7 @@ decodeEventData decoder callbacks message =
 
 
 type MySub msg
-    = Listen String Bool (List (EventListener msg)) (Message -> msg) (Status -> msg)
+    = Listen String Bool (List (EventListener msg)) (Message -> msg) (Status -> msg) ReconnectConfig
 
 
 type MyCmd msg
@@ -273,8 +363,8 @@ type MyCmd msg
 
 
 subMap : (a -> b) -> MySub a -> MySub b
-subMap func (Listen url creds events onMessage onStatus) =
-    Listen url creds (List.map (mapEventListener func) events) (func << onMessage) (func << onStatus)
+subMap func (Listen url creds events onMessage onStatus reconnectCfg) =
+    Listen url creds (List.map (mapEventListener func) events) (func << onMessage) (func << onStatus) reconnectCfg
 
 
 mapEventListener : (a -> b) -> EventListener a -> EventListener b
@@ -303,10 +393,13 @@ type alias State msg =
 type alias ConnectionState msg =
     { handle : Json.Decode.Value
     , status : Status
+    , withCredentials : Bool
     , onMessage : Message -> msg
     , onStatus : Status -> msg
     , eventListeners : List (EventListener msg)
     , explicitClose : Bool
+    , reconnectConfig : ReconnectConfig
+    , reconnectAttempt : Int
     }
 
 
@@ -316,6 +409,7 @@ type SelfMsg
     | SseNamedMessage String String String String
     | SseClosed String
     | SseError String String
+    | SseScheduledReconnect String
 
 
 
@@ -352,7 +446,7 @@ collectSubs subs =
 addSub : MySub msg -> Dict String (MySub msg) -> Dict String (MySub msg)
 addSub sub dict =
     case sub of
-        Listen url _ _ _ _ ->
+        Listen url _ _ _ _ _ ->
             Dict.insert url sub dict
 
 
@@ -412,31 +506,34 @@ openNewConnections router activeSubs urls state =
                 Nothing ->
                     openNewConnections router activeSubs rest state
 
-                Just (Listen _ creds events onMessage onStatus) ->
-                    openConnection router url creds events onMessage onStatus state
+                Just (Listen _ creds events onMessage onStatus reconnectCfg) ->
+                    openConnection router url creds events onMessage onStatus reconnectCfg 0 state
                         |> Task.andThen (openNewConnections router activeSubs rest)
 
 
-openConnection : Platform.Router msg SelfMsg -> String -> Bool -> List (EventListener msg) -> (Message -> msg) -> (Status -> msg) -> State msg -> Task Never (State msg)
-openConnection router url creds events onMessage onStatus state =
+openConnection : Platform.Router msg SelfMsg -> String -> Bool -> List (EventListener msg) -> (Message -> msg) -> (Status -> msg) -> ReconnectConfig -> Int -> State msg -> Task Never (State msg)
+openConnection router url creds events onMessage onStatus reconnectCfg attempt state =
     let
         sendSelf event =
             Platform.sendToSelf router (decodeSelfEvent url event)
     in
     SseFFI.connect url creds sendSelf
-        |> Task.andThen (finishOpen router url events onMessage onStatus state sendSelf)
+        |> Task.andThen (finishOpen router url creds events onMessage onStatus reconnectCfg attempt state sendSelf)
 
 
-finishOpen : Platform.Router msg SelfMsg -> String -> List (EventListener msg) -> (Message -> msg) -> (Status -> msg) -> State msg -> (Json.Decode.Value -> Task Never ()) -> Json.Decode.Value -> Task Never (State msg)
-finishOpen router url events onMessage onStatus state sendSelf handle =
+finishOpen : Platform.Router msg SelfMsg -> String -> Bool -> List (EventListener msg) -> (Message -> msg) -> (Status -> msg) -> ReconnectConfig -> Int -> State msg -> (Json.Decode.Value -> Task Never ()) -> Json.Decode.Value -> Task Never (State msg)
+finishOpen router url creds events onMessage onStatus reconnectCfg attempt state sendSelf handle =
     let
         conn =
             { handle = handle
             , status = Status.Connecting
+            , withCredentials = creds
             , onMessage = onMessage
             , onStatus = onStatus
             , eventListeners = events
             , explicitClose = False
+            , reconnectConfig = reconnectCfg
+            , reconnectAttempt = attempt
             }
     in
     registerNamedListeners handle events sendSelf
@@ -481,6 +578,9 @@ tagWithUrl url selfMsg =
 
         SseError _ reason ->
             SseError url reason
+
+        SseScheduledReconnect _ ->
+            SseScheduledReconnect url
 
 
 selfMsgDecoder : Json.Decode.Decoder SelfMsg
@@ -528,7 +628,7 @@ updateExistingSubs activeSubs urls state =
             let
                 updatedState =
                     case ( Dict.get url activeSubs, Dict.get url state.connections ) of
-                        ( Just (Listen _ _ events onMessage onStatus), Just conn ) ->
+                        ( Just (Listen _ _ events onMessage onStatus reconnectCfg), Just conn ) ->
                             { state
                                 | connections =
                                     Dict.insert url
@@ -536,6 +636,7 @@ updateExistingSubs activeSubs urls state =
                                             | onMessage = onMessage
                                             , onStatus = onStatus
                                             , eventListeners = events
+                                            , reconnectConfig = reconnectCfg
                                         }
                                         state.connections
                             }
@@ -603,6 +704,9 @@ onSelfMsg router selfMsg state =
         SseError url reason ->
             handleError router url reason state
 
+        SseScheduledReconnect url ->
+            handleScheduledReconnect router url state
+
 
 handleOpen : Platform.Router msg SelfMsg -> String -> State msg -> Task Never (State msg)
 handleOpen router url state =
@@ -613,7 +717,7 @@ handleOpen router url state =
         Just conn ->
             let
                 updatedConn =
-                    { conn | status = Status.Open }
+                    { conn | status = Status.Open, reconnectAttempt = 0 }
 
                 updatedState =
                     { state | connections = Dict.insert url updatedConn state.connections }
@@ -688,6 +792,11 @@ findEventHandler eventName listeners =
                 findEventHandler eventName rest
 
 
+{-| Handle an unexpected server-side close (readyState == 2).
+
+The browser permanently closed the EventSource. If this is not an explicit
+user close, schedule a reconnect using exponential backoff.
+-}
 handleClosed : Platform.Router msg SelfMsg -> String -> State msg -> Task Never (State msg)
 handleClosed router url state =
     case Dict.get url state.connections of
@@ -703,9 +812,22 @@ handleClosed router url state =
                     { state | connections = Dict.insert url updatedConn state.connections }
             in
             Platform.sendToApp router (conn.onStatus Status.Closed)
-                |> Task.andThen (\_ -> Task.succeed updatedState)
+                |> Task.andThen
+                    (\_ ->
+                        if conn.explicitClose then
+                            Task.succeed updatedState
+
+                        else
+                            scheduleReconnect router url conn.reconnectConfig conn.reconnectAttempt updatedState
+                    )
 
 
+{-| Handle a transient connection error (readyState != 2).
+
+The browser would normally reconnect with a fixed ~3 s delay. Instead,
+we close the native EventSource and schedule our own attempt with
+exponential backoff so the delay grows appropriately.
+-}
 handleError : Platform.Router msg SelfMsg -> String -> String -> State msg -> Task Never (State msg)
 handleError router url reason state =
     case Dict.get url state.connections of
@@ -723,8 +845,107 @@ handleError router url reason state =
                 updatedState =
                     { state | connections = Dict.insert url updatedConn state.connections }
             in
-            Platform.sendToApp router (conn.onStatus errorStatus)
-                |> Task.andThen (\_ -> Task.succeed updatedState)
+            SseFFI.closeConnection conn.handle
+                |> Task.andThen (\_ -> Platform.sendToApp router (conn.onStatus errorStatus))
+                |> Task.andThen
+                    (\_ ->
+                        if conn.explicitClose then
+                            Task.succeed updatedState
+
+                        else
+                            scheduleReconnect router url conn.reconnectConfig conn.reconnectAttempt updatedState
+                    )
+
+
+{-| Compute the backoff delay for a given attempt number (0-indexed) and
+schedule a `SseScheduledReconnect` self-message after that delay.
+
+Returns the state unchanged — reconnection is purely timer-driven.
+-}
+scheduleReconnect : Platform.Router msg SelfMsg -> String -> ReconnectConfig -> Int -> State msg -> Task Never (State msg)
+scheduleReconnect router url config attempt state =
+    let
+        underLimit =
+            case config.maxAttempts of
+                Nothing ->
+                    True
+
+                Just maxAttempts ->
+                    attempt < maxAttempts
+    in
+    if underLimit then
+        let
+            delay =
+                min config.maxDelay
+                    (config.initialDelay * (config.multiplier ^ toFloat attempt))
+
+            reconnectTask =
+                Process.sleep delay
+                    |> Task.andThen (\_ -> Platform.sendToSelf router (SseScheduledReconnect url))
+        in
+        Process.spawn reconnectTask
+            |> Task.andThen (\_ -> Task.succeed state)
+
+    else
+        Task.succeed state
+
+
+{-| Fire when a backoff timer expires. Re-opens the EventSource from
+scratch, keeping all original connection parameters and incrementing the
+attempt counter. A successful `SseOpen` will reset the counter to zero.
+-}
+handleScheduledReconnect : Platform.Router msg SelfMsg -> String -> State msg -> Task Never (State msg)
+handleScheduledReconnect router url state =
+    case Dict.get url state.connections of
+        Nothing ->
+            Task.succeed state
+
+        Just conn ->
+            if conn.explicitClose then
+                Task.succeed state
+
+            else
+                let
+                    nextAttempt =
+                        conn.reconnectAttempt + 1
+
+                    reconnectingConn =
+                        { conn | status = Status.Connecting, reconnectAttempt = nextAttempt }
+
+                    reconnectingState =
+                        { state | connections = Dict.insert url reconnectingConn state.connections }
+
+                    sendSelf event =
+                        Platform.sendToSelf router (decodeSelfEvent url event)
+                in
+                Platform.sendToApp router (conn.onStatus Status.Connecting)
+                    |> Task.andThen
+                        (\_ ->
+                            SseFFI.connect url conn.withCredentials sendSelf
+                                |> Task.andThen (finishReconnect router url conn reconnectingState sendSelf)
+                        )
+
+
+{-| Complete a reconnect attempt: update the handle in state and re-register
+any named event listeners. The attempt counter and other fields are already
+set by `handleScheduledReconnect`.
+-}
+finishReconnect : Platform.Router msg SelfMsg -> String -> ConnectionState msg -> State msg -> (Json.Decode.Value -> Task Never ()) -> Json.Decode.Value -> Task Never (State msg)
+finishReconnect router url oldConn state sendSelf handle =
+    let
+        updatedConn =
+            case Dict.get url state.connections of
+                Just conn ->
+                    { conn | handle = handle }
+
+                Nothing ->
+                    { oldConn | handle = handle }
+
+        updatedState =
+            { state | connections = Dict.insert url updatedConn state.connections }
+    in
+    registerNamedListeners handle updatedConn.eventListeners sendSelf
+        |> Task.andThen (\_ -> Task.succeed updatedState)
 
 
 
