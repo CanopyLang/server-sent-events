@@ -400,6 +400,7 @@ type alias ConnectionState msg =
     , explicitClose : Bool
     , reconnectConfig : ReconnectConfig
     , reconnectAttempt : Int
+    , lastEventId : String
     }
 
 
@@ -534,6 +535,7 @@ finishOpen router url creds events onMessage onStatus reconnectCfg attempt state
             , explicitClose = False
             , reconnectConfig = reconnectCfg
             , reconnectAttempt = attempt
+            , lastEventId = ""
             }
     in
     registerNamedListeners handle events sendSelf
@@ -736,9 +738,19 @@ handleMessage router url msgData eventName lastId state =
             let
                 message =
                     buildMessage msgData eventName lastId
+
+                updatedConn =
+                    if String.isEmpty lastId then
+                        conn
+
+                    else
+                        { conn | lastEventId = lastId }
+
+                updatedState =
+                    { state | connections = Dict.insert url updatedConn state.connections }
             in
             Platform.sendToApp router (conn.onMessage message)
-                |> Task.andThen (\_ -> Task.succeed state)
+                |> Task.andThen (\_ -> Task.succeed updatedState)
 
 
 handleNamedMessage : Platform.Router msg SelfMsg -> String -> String -> String -> String -> State msg -> Task Never (State msg)
@@ -754,15 +766,25 @@ handleNamedMessage router url msgData eventName lastId state =
 
                 handler =
                     findEventHandler eventName conn.eventListeners
+
+                updatedConn =
+                    if String.isEmpty lastId then
+                        conn
+
+                    else
+                        { conn | lastEventId = lastId }
+
+                updatedState =
+                    { state | connections = Dict.insert url updatedConn state.connections }
             in
             case handler of
                 Just onEvent ->
                     Platform.sendToApp router (onEvent message)
-                        |> Task.andThen (\_ -> Task.succeed state)
+                        |> Task.andThen (\_ -> Task.succeed updatedState)
 
                 Nothing ->
                     Platform.sendToApp router (conn.onMessage message)
-                        |> Task.andThen (\_ -> Task.succeed state)
+                        |> Task.andThen (\_ -> Task.succeed updatedState)
 
 
 buildMessage : String -> String -> String -> Message
@@ -818,7 +840,7 @@ handleClosed router url state =
                             Task.succeed updatedState
 
                         else
-                            scheduleReconnect router url conn.reconnectConfig conn.reconnectAttempt updatedState
+                            scheduleReconnect router url conn.reconnectConfig conn.reconnectAttempt conn.onStatus updatedState
                     )
 
 
@@ -853,17 +875,20 @@ handleError router url reason state =
                             Task.succeed updatedState
 
                         else
-                            scheduleReconnect router url conn.reconnectConfig conn.reconnectAttempt updatedState
+                            scheduleReconnect router url conn.reconnectConfig conn.reconnectAttempt conn.onStatus updatedState
                     )
 
 
 {-| Compute the backoff delay for a given attempt number (0-indexed) and
 schedule a `SseScheduledReconnect` self-message after that delay.
 
-Returns the state unchanged — reconnection is purely timer-driven.
+When `maxAttempts` is set and the attempt count has reached the limit,
+dispatches `Status.Disconnected` to the application instead of scheduling
+another attempt. This lets the app show a "connection lost" message and
+offer a manual retry.
 -}
-scheduleReconnect : Platform.Router msg SelfMsg -> String -> ReconnectConfig -> Int -> State msg -> Task Never (State msg)
-scheduleReconnect router url config attempt state =
+scheduleReconnect : Platform.Router msg SelfMsg -> String -> ReconnectConfig -> Int -> (Status -> msg) -> State msg -> Task Never (State msg)
+scheduleReconnect router url config attempt onStatus state =
     let
         underLimit =
             case config.maxAttempts of
@@ -887,7 +912,10 @@ scheduleReconnect router url config attempt state =
             |> Task.andThen (\_ -> Task.succeed state)
 
     else
-        Task.succeed state
+        -- maxAttempts exhausted — notify the app that reconnection has
+        -- permanently given up so it can display a recovery UI.
+        Platform.sendToApp router (onStatus Status.Disconnected)
+            |> Task.andThen (\_ -> Task.succeed state)
 
 
 {-| Fire when a backoff timer expires. Re-opens the EventSource from
@@ -917,11 +945,32 @@ handleScheduledReconnect router url state =
 
                     sendSelf event =
                         Platform.sendToSelf router (decodeSelfEvent url event)
+
+                    -- Include Last-Event-ID as a URL query parameter so the
+                    -- server can resume the event stream from the correct
+                    -- position. Native EventSource reconnects send this as an
+                    -- HTTP header automatically, but since we open a brand-new
+                    -- EventSource on each of our reconnect attempts we must
+                    -- thread it manually via the URL.
+                    reconnectUrl =
+                        if String.isEmpty conn.lastEventId then
+                            url
+
+                        else
+                            let
+                                separator =
+                                    if String.contains "?" url then
+                                        "&"
+
+                                    else
+                                        "?"
+                            in
+                            url ++ separator ++ "lastEventId=" ++ conn.lastEventId
                 in
                 Platform.sendToApp router (conn.onStatus Status.Connecting)
                     |> Task.andThen
                         (\_ ->
-                            SseFFI.connect url conn.withCredentials sendSelf
+                            SseFFI.connect reconnectUrl conn.withCredentials sendSelf
                                 |> Task.andThen (finishReconnect router url conn reconnectingState sendSelf)
                         )
 
@@ -936,7 +985,9 @@ finishReconnect router url oldConn state sendSelf handle =
         updatedConn =
             case Dict.get url state.connections of
                 Just conn ->
-                    { conn | handle = handle }
+                    -- Preserve lastEventId from prior connection so the next
+                    -- reconnect (if any) can still send it.
+                    { conn | handle = handle, lastEventId = oldConn.lastEventId }
 
                 Nothing ->
                     { oldConn | handle = handle }

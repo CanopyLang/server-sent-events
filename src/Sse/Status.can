@@ -3,6 +3,7 @@ module Sse.Status exposing
     , isOpen
     , isClosed
     , isConnecting
+    , isDisconnected
     , toString
     )
 
@@ -20,7 +21,7 @@ for reporting connection problems.
 
 # Queries
 
-@docs isOpen, isClosed, isConnecting
+@docs isOpen, isClosed, isConnecting, isDisconnected
 
 
 # Display
@@ -39,14 +40,18 @@ for reporting connection problems.
 - `Connecting` - EventSource readyState 0. Initial connection or reconnection in progress.
 - `Open` - EventSource readyState 1. Connection is open and receiving events.
 - `Closed` - EventSource readyState 2. Connection has been closed.
-- `Error` - An error occurred. The String contains a description when available.
-  The EventSource may still attempt to reconnect automatically.
+- `Error` - A transient error occurred. The String contains a description when available.
+  The effect manager may schedule further reconnect attempts.
+- `Disconnected` - Reconnection was attempted the configured maximum number of times
+  and all attempts failed. No further reconnection will occur. Use this variant to show
+  the user a "connection lost" message and offer a manual retry button.
 -}
 type Status
     = Connecting
     | Open
     | Closed
     | Error String
+    | Disconnected
 
 
 
@@ -66,13 +71,34 @@ isOpen status =
 
 {-| Check if the connection is in a terminal closed state.
 
-Returns True only for explicit `Closed` status, not for `Error`
-(since errors may trigger automatic reconnection).
+Returns True for `Closed` (explicitly closed by user or server) and
+`Disconnected` (max reconnect attempts exhausted). Returns False for
+`Error` since errors may trigger further reconnection attempts.
 -}
 isClosed : Status -> Bool
 isClosed status =
     case status of
         Closed ->
+            True
+
+        Disconnected ->
+            True
+
+        _ ->
+            False
+
+
+{-| Check if the connection has permanently given up reconnecting.
+
+Returns True only when `maxAttempts` in the reconnect configuration has
+been reached and no further reconnect attempts will be made. This is the
+signal to show the user a "connection lost, please refresh" message or
+a manual retry button.
+-}
+isDisconnected : Status -> Bool
+isDisconnected status =
+    case status of
+        Disconnected ->
             True
 
         _ ->
@@ -116,3 +142,6 @@ toString status =
 
             else
                 "Error: " ++ reason
+
+        Disconnected ->
+            "Disconnected"

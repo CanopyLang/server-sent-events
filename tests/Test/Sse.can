@@ -399,7 +399,7 @@ subMapTests =
             \() ->
                 let
                     original =
-                        Sse.Listen "/url" False [] .data Status.toString
+                        Sse.Listen "/url" False [] .data Status.toString Sse.defaultReconnect
 
                     mapped =
                         Sse.subMap String.toUpper original
@@ -411,43 +411,43 @@ subMapTests =
                         }
                 in
                 case mapped of
-                    Sse.Listen url creds events onMsg onStat ->
+                    Sse.Listen url creds events onMsg onStat _ ->
                         Expect.equal "HELLO" (onMsg msg)
         , test "maps onStatus function" <|
             \() ->
                 let
                     original =
-                        Sse.Listen "/url" False [] .data Status.toString
+                        Sse.Listen "/url" False [] .data Status.toString Sse.defaultReconnect
 
                     mapped =
                         Sse.subMap String.toUpper original
                 in
                 case mapped of
-                    Sse.Listen url creds events onMsg onStat ->
+                    Sse.Listen url creds events onMsg onStat _ ->
                         Expect.equal "OPEN" (onStat Open)
         , test "preserves url" <|
             \() ->
                 let
                     original =
-                        Sse.Listen "/api/stream" True [] .data Status.toString
+                        Sse.Listen "/api/stream" True [] .data Status.toString Sse.defaultReconnect
 
                     mapped =
                         Sse.subMap String.toUpper original
                 in
                 case mapped of
-                    Sse.Listen url creds events onMsg onStat ->
+                    Sse.Listen url creds events onMsg onStat _ ->
                         Expect.equal "/api/stream" url
         , test "preserves withCredentials" <|
             \() ->
                 let
                     original =
-                        Sse.Listen "/url" True [] .data Status.toString
+                        Sse.Listen "/url" True [] .data Status.toString Sse.defaultReconnect
 
                     mapped =
                         Sse.subMap String.toUpper original
                 in
                 case mapped of
-                    Sse.Listen url creds events onMsg onStat ->
+                    Sse.Listen url creds events onMsg onStat _ ->
                         Expect.equal True creds
         , test "maps event listeners" <|
             \() ->
@@ -456,7 +456,7 @@ subMapTests =
                         Sse.on "evt" .data
 
                     original =
-                        Sse.Listen "/url" False [listener] .data Status.toString
+                        Sse.Listen "/url" False [listener] .data Status.toString Sse.defaultReconnect
 
                     mapped =
                         Sse.subMap String.toUpper original
@@ -468,7 +468,7 @@ subMapTests =
                         }
                 in
                 case mapped of
-                    Sse.Listen url creds events onMsg onStat ->
+                    Sse.Listen url creds events onMsg onStat _ ->
                         case events of
                             [] ->
                                 Expect.fail "Expected one event listener"

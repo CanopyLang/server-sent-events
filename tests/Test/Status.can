@@ -16,6 +16,7 @@ tests =
     describe "Sse.Status"
         [ toStringTests
         , queryTests
+        , disconnectedTests
         ]
 
 
@@ -64,4 +65,28 @@ queryTests =
             \() -> Status.isConnecting Closed |> Expect.equal False
         , test "isConnecting Error" <|
             \() -> Status.isConnecting (Error "err") |> Expect.equal False
+        ]
+
+
+disconnectedTests : Test
+disconnectedTests =
+    describe "Disconnected"
+        [ test "toString Disconnected" <|
+            \() -> Status.toString Disconnected |> Expect.equal "Disconnected"
+        , test "isDisconnected Disconnected" <|
+            \() -> Status.isDisconnected Disconnected |> Expect.equal True
+        , test "isDisconnected Open" <|
+            \() -> Status.isDisconnected Open |> Expect.equal False
+        , test "isDisconnected Connecting" <|
+            \() -> Status.isDisconnected Connecting |> Expect.equal False
+        , test "isDisconnected Closed" <|
+            \() -> Status.isDisconnected Closed |> Expect.equal False
+        , test "isDisconnected Error" <|
+            \() -> Status.isDisconnected (Error "err") |> Expect.equal False
+        , test "isClosed Disconnected is True" <|
+            \() -> Status.isClosed Disconnected |> Expect.equal True
+        , test "isOpen Disconnected" <|
+            \() -> Status.isOpen Disconnected |> Expect.equal False
+        , test "isConnecting Disconnected" <|
+            \() -> Status.isConnecting Disconnected |> Expect.equal False
         ]
